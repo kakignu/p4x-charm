@@ -1,0 +1,5 @@
+aiohttp>=3.9
+playwright>=1.50
+mlx-whisper>=0.4
+chibi-yomi @ git+https://github.com/simulacra-inc/chibi-yomi.git
+chibi-tts @ git+https://github.com/simulacra-inc/chibi-tts.git

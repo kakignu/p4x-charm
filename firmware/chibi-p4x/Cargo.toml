@@ -1,0 +1,26 @@
+[package]
+name = "chibi-p4x"
+description = "chibi-tts + chibi-yomi (chibi-runtime) を CoreP4X のファームウェアから C で呼べる形に包む"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# ブラウザ向けの実行環境 chibi-runtime (rev 5108208) を vendor/ に取り込み、計測と P4 向けの高速化を足している
+chibi-core = { path = "vendor/core" }
+chibi-tts  = { path = "vendor/tts" }
+chibi-yomi = { path = "vendor/yomi" }
+unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
+
+[features]
+# P4 向けの計算の並べ方を Mac でも使い、音が変わらないことを確かめるためのもの
+small-tile = ["chibi-core/small-tile"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

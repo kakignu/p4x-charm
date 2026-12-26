@@ -1,0 +1,9 @@
+# 自分の Wi-Fi とブリッジのトークン（secrets.example.h を写して作る）
+firmware/P4XCharm/secrets.h
+# 環境ごとに作られるもの
+bridge/.venv/
+firmware/chibi-p4x/target/
+__pycache__/
+*.pyc
+build/
+.DS_Store

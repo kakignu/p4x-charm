@@ -1,0 +1,4 @@
+#!/bin/zsh
+# どこからでも `charm serve|doctor|token|login` で起動できるラッパー
+DIR="${0:A:h:h}"
+exec "$DIR/bridge/.venv/bin/python" "$DIR/bridge/bridge.py" "$@"

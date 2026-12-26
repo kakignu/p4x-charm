@@ -1,0 +1,876 @@
+diff -ruN -x target upstream/crates/core/Cargo.toml firmware/chibi-p4x/vendor/core/Cargo.toml
+--- upstream/crates/core/Cargo.toml	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/core/Cargo.toml	2026-12-26 04:46:22
+@@ -1,6 +1,10 @@
+ [package]
+ name = "chibi-core"
+ description = "GGUF reading, weight expansion and SIMD kernels shared by the chibi runtimes"
+-version.workspace = true
+-edition.workspace = true
+-publish.workspace = true
++version = "0.1.0"
++edition = "2024"
++publish = false
++
++[features]
++# ESP32-P4 向けの小さいタイルを他の CPU でも使う（結果の照合用）
++small-tile = []
+diff -ruN -x target upstream/crates/core/src/integer.rs firmware/chibi-p4x/vendor/core/src/integer.rs
+--- upstream/crates/core/src/integer.rs	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/core/src/integer.rs	2026-12-26 05:56:56
+@@ -33,7 +33,26 @@
+     }
+ 
+     pub fn apply(&self, x: &[f32], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
++        // 行は互いに独立なので、前半と後半を 2 つのコアで計算してつなぐ
++        if let Some(cut) = crate::par::cut(rows) {
++            let (head, tail) = x[..rows * inputs].split_at(cut * inputs);
++            let (mut y, rest) = crate::par::join(|| self.apply_rows(head, bias, cut, inputs, outputs),
++                                                 || self.apply_rows(tail, bias, rows - cut, inputs, outputs));
++            y.extend_from_slice(&rest);
++            return y;
++        }
++        self.apply_rows(x, bias, rows, inputs, outputs)
++    }
++
++    fn apply_rows(&self, x: &[f32], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
+         match self.w {
++            // p4x-charm: 16 ビット整数の長い内積で取る（ビットは変わる。wide.rs）
++            // 行が少ないと重みを丸め直す手間のほうが大きいので、下の 8 ビットの形を使う（読みのモデルがそう）
++            Weights::Q4(raw) if self.integer && rows >= 16 && crate::wide::enabled(inputs) =>
++                Q4 { raw, inputs, outputs, blocks: inputs / BLOCK }.apply_wide(x, bias, rows),
++            // wasm 以外では、行ごと・出力ごとの 32 要素の内積にまとめた形を使う（結果は apply と同じビットになる）
++            Weights::Q4(raw) if self.integer && !cfg!(target_arch = "wasm32") =>
++                Q4 { raw, inputs, outputs, blocks: inputs / BLOCK }.apply_dots(x, bias, rows),
+             Weights::Q4(raw) if self.integer => Q4 { raw, inputs, outputs, blocks: inputs / BLOCK }.apply(x, bias, rows),
+             _ => linear::linear_rows(x, &self.w, bias, rows, inputs, outputs),
+         }
+@@ -48,7 +67,154 @@
+     blocks: usize,
+ }
+ 
++/// 一度にほどく出力の数。重みは 8 本 × inputs バイトになり、1 次キャッシュに収まる。
++const GROUP: usize = 8;
++
++/// 32 個の 8 ビット値の内積。
++#[inline(always)]
++fn dot32(x: &[i8; BLOCK], w: &[i8; BLOCK]) -> i32 {
++    let mut p = 0i32;
++    for j in 0..BLOCK {
++        p += i32::from(x[j]) * i32::from(w[j]);
++    }
++    p
++}
++
++/// ESP32-P4 の SIMD 命令 (PIE) で内積を取るか。実機での照合用に切り替えられる。
++pub static PIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(cfg!(target_arch = "riscv32"));
++
++#[cfg(target_arch = "riscv32")]
++unsafe extern "C" {
++    /// asm/p4_dots.S。out[b] = x と w の b 番目の 32 要素どうしの内積。x, w は 16 バイト境界にあること。
++    fn p4_dots_s8(x: *const i8, w: *const i8, out: *mut i32, count: i32);
++}
++
++/// 16 バイト境界から始まる 8 ビット値の列（PIE のロードは境界にないと黙って手前から読む）。
++struct Aligned {
++    store: Vec<i8>,
++    skip: usize,
++    len: usize,
++}
++
++impl Aligned {
++    fn new(len: usize) -> Self {
++        let store = vec![0i8; len + 15];
++        let skip = store.as_ptr().align_offset(16);
++        Aligned { store, skip, len }
++    }
++}
++
++impl std::ops::Deref for Aligned {
++    type Target = [i8];
++    fn deref(&self) -> &[i8] {
++        &self.store[self.skip..self.skip + self.len]
++    }
++}
++
++impl std::ops::DerefMut for Aligned {
++    fn deref_mut(&mut self) -> &mut [i8] {
++        &mut self.store[self.skip..self.skip + self.len]
++    }
++}
++
+ impl Q4<'_> {
++    /// x[rows, inputs] · wᵀ + bias を、16 ビット整数の内積で取る（p4x-charm が足した。wide.rs）。
++    fn apply_wide(&self, x: &[f32], bias: Option<&[f32]>, rows: usize) -> Vec<f32> {
++        let (inputs, outputs, blocks) = (self.inputs, self.outputs, self.blocks);
++        let mut y = match bias {
++            Some(b) => b[..outputs].repeat(rows),
++            None => vec![0f32; rows * outputs],
++        };
++        let size = blocks * Q4_BYTES;
++        // 重みの実際の値は 目盛り × 4 ビット値 + 最小値
++        let fill = |o: usize, line: &mut [f32]| {
++            let raw = &self.raw[o * size..(o + 1) * size];
++            for b in 0..blocks {
++                let block: &[u8; Q4_BYTES] = raw[b * Q4_BYTES..(b + 1) * Q4_BYTES].try_into().unwrap();
++                let (scale, minimum) = (crate::weights::half_at(block, 0), crate::weights::half_at(block, 2));
++                let out = &mut line[b * BLOCK..(b + 1) * BLOCK];
++                for j in 0..16 {
++                    out[j] = scale * f32::from(block[4 + j] & 15) + minimum;
++                    out[16 + j] = scale * f32::from(block[4 + j] >> 4) + minimum;
++                }
++            }
++        };
++        let rounded = crate::wide::kept(self.raw.as_ptr() as usize, || crate::wide::Rounded::new(inputs, outputs, fill));
++        crate::wide::rows_into(x, rows, inputs, outputs, &rounded, &mut y);
++        y
++    }
++
++    /// `apply` と同じ計算を、SIMD の無い CPU（ESP32-P4）向けに並べ替えたもの（p4x-charm が足した）。4 ビットの重みは
++    /// 出力 GROUP 本ぶんを一度だけ 8 ビットにほどき、各行はブロックごとの内積を取る。整数の和は順序によらず、
++    /// 浮動小数の足し方は `tile` と同じ順（ブロック順に 積の項、最小値の項）なので、結果は `apply` と同じビットになる。
++    fn apply_dots(&self, x: &[f32], bias: Option<&[f32]>, rows: usize) -> Vec<f32> {
++        let (inputs, outputs, blocks) = (self.inputs, self.outputs, self.blocks);
++        assert!(x.len() >= rows * inputs);
++        let pie = PIE.load(std::sync::atomic::Ordering::Relaxed);
++        #[allow(unused_mut)]
++        let mut products = vec![0i32; blocks];
++        let span = crate::profile::span("q.round");
++        let mut xv = Aligned::new(rows * inputs);
++        let (mut xscale, mut xsum) = (vec![0f32; rows * blocks], vec![0f32; rows * blocks]);
++        for row in 0..rows {
++            for b in 0..blocks {
++                let base = row * inputs + b * BLOCK;
++                let block: &[f32; BLOCK] = x[base..base + BLOCK].try_into().unwrap();
++                let (scale, sum) = round(block, &mut xv, |h| base + 4 * h);
++                xscale[row * blocks + b] = scale;
++                xsum[row * blocks + b] = sum;
++            }
++        }
++        drop(span);
++        let size = blocks * Q4_BYTES;
++        let mut wv = Aligned::new(GROUP * inputs);
++        let (mut wscale, mut wmin) = (vec![0f32; GROUP * blocks], vec![0f32; GROUP * blocks]);
++        let mut y = vec![0f32; rows * outputs];
++        for first in (0..outputs).step_by(GROUP) {
++            let group = (outputs - first).min(GROUP);
++            let span = crate::profile::span("q.unpack");
++            for k in 0..group {
++                let raw = &self.raw[(first + k) * size..(first + k + 1) * size];
++                for b in 0..blocks {
++                    let block: &[u8; Q4_BYTES] = raw[b * Q4_BYTES..(b + 1) * Q4_BYTES].try_into().unwrap();
++                    wscale[k * blocks + b] = crate::weights::half_at(block, 0);
++                    wmin[k * blocks + b] = crate::weights::half_at(block, 2);
++                    let out = &mut wv[k * inputs + b * BLOCK..k * inputs + (b + 1) * BLOCK];
++                    for j in 0..16 {
++                        out[j] = (block[4 + j] & 15) as i8;
++                        out[16 + j] = (block[4 + j] >> 4) as i8;
++                    }
++                }
++            }
++            drop(span);
++            let _dots = crate::profile::span("q.dots");
++            for row in 0..rows {
++                let xr = &xv[row * inputs..(row + 1) * inputs];
++                let (rs, rsum) = (&xscale[row * blocks..(row + 1) * blocks], &xsum[row * blocks..(row + 1) * blocks]);
++                for k in 0..group {
++                    let wr = &wv[k * inputs..(k + 1) * inputs];
++                    let (ws, wm) = (&wscale[k * blocks..(k + 1) * blocks], &wmin[k * blocks..(k + 1) * blocks]);
++                    let mut sum = bias.map_or(0.0, |b| b.get(first + k).copied().unwrap_or(0.0));
++                    #[cfg(target_arch = "riscv32")]
++                    if pie {
++                        unsafe { p4_dots_s8(xr.as_ptr(), wr.as_ptr(), products.as_mut_ptr(), blocks as i32) };
++                    }
++                    for b in 0..blocks {
++                        let p = if cfg!(target_arch = "riscv32") && pie {
++                            products[b]
++                        } else {
++                            dot32(xr[b * BLOCK..(b + 1) * BLOCK].try_into().unwrap(), wr[b * BLOCK..(b + 1) * BLOCK].try_into().unwrap())
++                        };
++                        sum += rs[b] * ws[b] * p as f32;
++                        sum += wm[b] * rsum[b];
++                    }
++                    y[row * outputs + first + k] = sum;
++                }
++            }
++        }
++        y
++    }
++
+     /// x[rows, inputs] · wᵀ + bias.
+     fn apply(&self, x: &[f32], bias: Option<&[f32]>, rows: usize) -> Vec<f32> {
+         assert!(x.len() >= rows * self.inputs);
+diff -ruN -x target upstream/crates/core/src/lib.rs firmware/chibi-p4x/vendor/core/src/lib.rs
+--- upstream/crates/core/src/lib.rs	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/core/src/lib.rs	2026-12-26 05:54:57
+@@ -6,3 +6,132 @@
+ pub mod npy;
+ pub mod ops;
+ pub mod weights;
++pub mod wide;
++
++/// 段階ごとの所要時間の記録（p4x-charm が足したもの）。`profile::take()` で読み出して消す。
++pub mod profile {
++    use std::sync::Mutex;
++    use std::time::Instant;
++
++    static TIMES: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
++
++    pub struct Span(&'static str, Instant);
++
++    pub fn span(name: &'static str) -> Span {
++        Span(name, Instant::now())
++    }
++
++    impl Drop for Span {
++        fn drop(&mut self) {
++            let ms = self.1.elapsed().as_micros() as u32;   // 短い区間が 0 にならないよう、マイクロ秒で貯める
++            let mut times = TIMES.lock().unwrap();
++            match times.iter_mut().find(|(n, _)| *n == self.0) {
++                Some(entry) => entry.1 += ms,
++                None => times.push((self.0, ms)),
++            }
++        }
++    }
++
++    pub fn take() -> String {
++        std::mem::take(&mut *TIMES.lock().unwrap()).iter().map(|(n, us)| format!("{n}={}", us / 1000)).collect::<Vec<_>>().join(" ")
++    }
++}
++
++/// 行ごとに独立な計算を 2 つのスレッドに分ける（p4x-charm が足したもの）。ESP32-P4 の 2 コアを使うためで、
++/// 各行の計算は分けても同じ順序で行われるので、結果は 1 スレッドのときとビット単位で同じになる。
++pub mod par {
++    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++    use std::sync::{Condvar, Mutex};
++
++    static TWO: AtomicBool = AtomicBool::new(false);
++    /// 分けた計算の最中か。その中でさらに分けると、2 コアに 3 本目のスレッドが乗るだけになる。
++    static ACTIVE: AtomicBool = AtomicBool::new(false);
++    /// これより少ない行はスレッドを起こすほうが高くつく
++    const MIN_ROWS: usize = 16;
++    const STACK: usize = 24 * 1024;
++
++    pub fn set_two_threads(on: bool) {
++        TWO.store(on, Ordering::Relaxed);
++    }
++
++    /// 行を分ける位置（4 の倍数。4 行ずつまとめて計算する箇所の区切りを変えないため）。分けないなら None。
++    pub fn cut(rows: usize) -> Option<usize> {
++        (TWO.load(Ordering::Relaxed) && !ACTIVE.load(Ordering::Relaxed) && rows >= MIN_ROWS).then(|| (rows / 2).next_multiple_of(4))
++    }
++
++    /// `second` を別スレッドで、`first` をこのスレッドで走らせ、両方の結果を返す。
++    pub fn join<A, B: Send>(first: impl FnOnce() -> A, second: impl FnOnce() -> B + Send) -> (A, B) {
++        if ACTIVE.swap(true, Ordering::Relaxed) {
++            return (first(), second());
++        }
++        let result = spawn(first, second);
++        ACTIVE.store(false, Ordering::Relaxed);
++        result
++    }
++
++    /// 互いに独立な 2 つの計算を、2 スレッドが使えるなら並べて、使えないなら順に行う。
++    pub fn both<A, B: Send>(first: impl FnOnce() -> A, second: impl FnOnce() -> B + Send) -> (A, B) {
++        if TWO.load(Ordering::Relaxed) { join(first, second) } else { (first(), second()) }
++    }
++
++    /// 相方のスレッドに渡す仕事。呼び出し側は終わるまで待つので、借用は仕事の間ずっと生きている。
++    struct Job(*mut (dyn FnMut() + Send));
++    unsafe impl Send for Job {}
++
++    struct Desk {
++        job: Option<Job>,
++        busy: bool,
++    }
++
++    static DESK: Mutex<Desk> = Mutex::new(Desk { job: None, busy: false });
++    static POSTED: Condvar = Condvar::new();
++    static DONE: Condvar = Condvar::new();
++    /// 0: まだ起こしていない、1: 相方がいる、2: 起こせなかった（以後は 1 スレッドで計算する）
++    static WORKER: AtomicU8 = AtomicU8::new(0);
++
++    /// 相方のスレッドは一度だけ起こして使い回す。計算のたびに作ると、ESP32 ではスタックの確保にいずれ失敗する。
++    fn worker() -> bool {
++        if WORKER.load(Ordering::Relaxed) == 0 {
++            let started = std::thread::Builder::new().stack_size(STACK).spawn(|| {
++                loop {
++                    let mut desk = DESK.lock().unwrap();
++                    while desk.job.is_none() {
++                        desk = POSTED.wait(desk).unwrap();
++                    }
++                    let job = desk.job.take().unwrap();
++                    drop(desk);
++                    unsafe { (*job.0)() };
++                    DESK.lock().unwrap().busy = false;
++                    DONE.notify_one();
++                }
++            });
++            WORKER.store(if started.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
++        }
++        WORKER.load(Ordering::Relaxed) == 1
++    }
++
++    fn spawn<A, B: Send>(first: impl FnOnce() -> A, second: impl FnOnce() -> B + Send) -> (A, B) {
++        if !worker() {
++            return (first(), second());
++        }
++        let mut result = None;
++        let mut second = Some(second);
++        let mut job = || result = Some((second.take().unwrap())());
++        let erased: &mut (dyn FnMut() + Send) = &mut job;
++        // 寿命を消して渡す。下で終わりを待つので、仕事が借りているものはそれまで生きている。
++        let erased: *mut (dyn FnMut() + Send + 'static) = unsafe { std::mem::transmute(erased) };
++        {
++            let mut desk = DESK.lock().unwrap();
++            desk.job = Some(Job(erased));
++            desk.busy = true;
++        }
++        POSTED.notify_one();
++        let a = first();
++        let mut desk = DESK.lock().unwrap();
++        while desk.busy {
++            desk = DONE.wait(desk).unwrap();
++        }
++        drop(desk);
++        (a, result.expect("the second half ran"))
++    }
++}
+diff -ruN -x target upstream/crates/core/src/linear.rs firmware/chibi-p4x/vendor/core/src/linear.rs
+--- upstream/crates/core/src/linear.rs	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/core/src/linear.rs	2026-12-26 04:46:22
+@@ -5,6 +5,8 @@
+ 
+ const ROWS: usize = 4;
+ const COLUMNS: usize = 16;
++/// 4 行 × 4 列のタイルを使うか（p4x-charm が足した。ESP32-P4 向け）。
++const SMALL: bool = cfg!(target_arch = "riscv32") || cfg!(feature = "small-tile");
+ 
+ #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+ #[allow(clippy::too_many_arguments)]
+@@ -60,8 +62,32 @@
+             r += ROWS;
+             continue;
+         }
+-        if block == ROWS && width == COLUMNS {
++        // p4x-charm: ESP32-P4 は浮動小数レジスタが 32 本で、4 行 × 16 列の和 64 個は入りきらずメモリを往復する。
++        // 4 行 × 4 列ずつに分けてレジスタに載せる。各出力が入力を足す順は変わらないので、結果は同じビットになる。
++        if SMALL && block == ROWS && width == COLUMNS {
+             let xr: [&[f32]; ROWS] = std::array::from_fn(|a| &x[(r + a) * xs..(r + a) * xs + inputs]);
++            assert!(w.len() >= (inputs - 1) * stride + column + COLUMNS);
++            for c in (0..COLUMNS).step_by(4) {
++                let mut sums = [[0f32; 4]; ROWS];
++                for (a, sum) in sums.iter_mut().enumerate() {
++                    sum.copy_from_slice(&y[(r + a) * outputs + o + c..(r + a) * outputs + o + c + 4]);
++                }
++                for i in 0..inputs {
++                    // 上の assert が範囲を保証している
++                    let wv: &[f32; 4] = unsafe { &*w.as_ptr().add(i * stride + column + c).cast() };
++                    for a in 0..ROWS {
++                        let xv = xr[a][i];
++                        for j in 0..4 {
++                            sums[a][j] += xv * wv[j];
++                        }
++                    }
++                }
++                for (a, sum) in sums.iter().enumerate() {
++                    y[(r + a) * outputs + o + c..(r + a) * outputs + o + c + 4].copy_from_slice(sum);
++                }
++            }
++        } else if block == ROWS && width == COLUMNS {
++            let xr: [&[f32]; ROWS] = std::array::from_fn(|a| &x[(r + a) * xs..(r + a) * xs + inputs]);
+             let mut sums = [[0f32; COLUMNS]; ROWS];
+             for (a, sum) in sums.iter_mut().enumerate() {
+                 sum.copy_from_slice(&y[(r + a) * outputs + o..(r + a) * outputs + o + COLUMNS]);
+@@ -96,6 +122,17 @@
+ /// y[rows, outputs] += x[rows, inputs] · w[inputs, outputs].
+ pub fn accumulate(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
+     assert!(x.len() >= rows * inputs && w.len() >= inputs * outputs && y.len() >= rows * outputs);
++    // 行は互いに独立なので、前半と後半を 2 つのコアで計算する
++    if let Some(cut) = crate::par::cut(rows) {
++        let (xa, xb) = x[..rows * inputs].split_at(cut * inputs);
++        let (ya, yb) = y[..rows * outputs].split_at_mut(cut * outputs);
++        crate::par::join(|| accumulate_rows(xa, w, cut, inputs, outputs, ya), || accumulate_rows(xb, w, rows - cut, inputs, outputs, yb));
++        return;
++    }
++    accumulate_rows(x, w, rows, inputs, outputs, y);
++}
++
++fn accumulate_rows(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
+     let mut o = 0;
+     while o < outputs {
+         let width = (outputs - o).min(COLUMNS);
+diff -ruN -x target upstream/crates/core/src/ops.rs firmware/chibi-p4x/vendor/core/src/ops.rs
+--- upstream/crates/core/src/ops.rs	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/core/src/ops.rs	2026-12-26 04:51:04
+@@ -77,6 +77,16 @@
+ 
+ /// The erf form, as PyTorch's F.gelu.
+ pub fn gelu(x: &mut [f32]) {
++    // 要素ごとの計算なので、半分ずつ 2 コアで行う（p4x-charm が足した）
++    if let Some(cut) = crate::par::cut(x.len() / 64) {
++        let (a, b) = x.split_at_mut(cut * 64);
++        crate::par::join(|| gelu_part(a), || gelu_part(b));
++        return;
++    }
++    gelu_part(x);
++}
++
++fn gelu_part(x: &mut [f32]) {
+     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+     let x = {
+         use core::arch::wasm32::*;
+diff -ruN -x target upstream/crates/core/src/wide.rs firmware/chibi-p4x/vendor/core/src/wide.rs
+--- upstream/crates/core/src/wide.rs	1970-01-01 09:00:00
++++ firmware/chibi-p4x/vendor/core/src/wide.rs	2026-12-26 15:39:37
+@@ -0,0 +1,236 @@
++//! p4x-charm が足したもの: 行列積を 16 ビット整数の内積で取る。ESP32-P4 の SIMD 命令 (PIE) は整数しか扱えず、
++//! 浮動小数の積和は 1 つずつになるので、行ごとに ±1023 へ丸めてから 8 要素ずつ掛けて足す。
++//!
++//! 丸めるので結果は浮動小数の計算と同じビットにはならない（1 行の最大値の 1/1023 刻み）。Q4_1 の重みは元が
++//! 4 ビットなので、出力ごとに ±1023 へ直しても失うものはほぼ無い。入力は、元の整数積がブロックごとに 8 ビットへ
++//! 丸めていたのを、行ごとに 11 ビットへ丸める形に変わる。
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// この計算を使うか。ESP32-P4 では既定で使う。他の CPU では音の照合のために切り替えられる。
++pub static FAST: AtomicBool = AtomicBool::new(cfg!(target_arch = "riscv32"));
++
++const TOP: f32 = 1023.0;
++/// 内積の長さの上限: 1023² × 2000 < 2³¹ なので、和は 32 ビットに収まる。
++const MAX_LEN: usize = 2000;
++/// 一度に丸めておく重みの量（16 ビット値の個数）。1 次キャッシュに収まる 16 KB。
++const TILE: usize = 8192;
++
++pub fn enabled(inputs: usize) -> bool {
++    FAST.load(Ordering::Relaxed) && inputs <= MAX_LEN
++}
++
++#[cfg(target_arch = "riscv32")]
++unsafe extern "C" {
++    /// asm/p4_dots.S。out[k] = x と w の k 行目（8·vecs 要素ずつ）の内積。x, w は 16 バイト境界にあること。
++    fn p4_dots_s16(x: *const i16, w: *const i16, out: *mut i32, count: i32, vecs: i32);
++}
++
++/// 16 バイト境界から始まる 16 ビット値の列（PIE のロードは境界にないと黙って手前から読む）。
++struct Words {
++    store: Vec<i16>,
++    skip: usize,
++    len: usize,
++}
++
++impl Words {
++    fn new(len: usize) -> Self {
++        let store = vec![0i16; len + 8];
++        let skip = store.as_ptr().cast::<u8>().align_offset(16) / 2;
++        Words { store, skip, len }
++    }
++
++    fn all(&self) -> &[i16] {
++        &self.store[self.skip..self.skip + self.len]
++    }
++
++    fn all_mut(&mut self) -> &mut [i16] {
++        &mut self.store[self.skip..self.skip + self.len]
++    }
++}
++
++/// row を ±1023 に丸めて out の先頭に置き（残りは 0 のまま）、1 目盛りの大きさを返す。
++fn quantize(row: &[f32], out: &mut [i16]) -> f32 {
++    let top = row.iter().fold(0f32, |m, v| m.max(v.abs()));
++    if !(top > 0.0 && top.is_finite()) {
++        out[..row.len()].fill(0);
++        return 0.0;
++    }
++    let inverse = TOP / top;
++    for (o, v) in out.iter_mut().zip(row) {
++        let t = v * inverse;
++        *o = (t + 0.5f32.copysign(t)) as i32 as i16;
++    }
++    top / TOP
++}
++
++/// out[k] = x と、w の k 行目（m 要素ずつ）の内積。
++fn dots(x: &[i16], w: &[i16], out: &mut [i32], m: usize) {
++    assert!(x.len() >= m && w.len() >= out.len() * m && m % 8 == 0 && !out.is_empty());
++    #[cfg(target_arch = "riscv32")]
++    if crate::integer::PIE.load(Ordering::Relaxed) {
++        unsafe { p4_dots_s16(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), out.len() as i32, (m / 8) as i32) };
++        return;
++    }
++    for (k, o) in out.iter_mut().enumerate() {
++        let mut sum = 0i32;
++        for (a, b) in x[..m].iter().zip(&w[k * m..(k + 1) * m]) {
++            sum += i32::from(*a) * i32::from(*b);
++        }
++        *o = sum;
++    }
++}
++
++/// ±1023 に丸めた重み [outputs, m]（m は 8 の倍数に切り上げた入力数）と、出力ごとの 1 目盛りの大きさ。
++pub struct Rounded {
++    values: Words,
++    scales: Vec<f32>,
++}
++
++impl Rounded {
++    /// `fill(o, line)` が出力 o の重み n 個を line に書く。
++    pub fn new(n: usize, outputs: usize, fill: impl Fn(usize, &mut [f32])) -> Self {
++        let m = n.next_multiple_of(8);
++        let mut values = Words::new(outputs * m);
++        let (mut scales, mut line) = (vec![0f32; outputs], vec![0f32; n]);
++        for o in 0..outputs {
++            fill(o, &mut line);
++            scales[o] = quantize(&line, &mut values.all_mut()[o * m..(o + 1) * m]);
++        }
++        Rounded { values, scales }
++    }
++}
++
++/// 丸めた重みの置き場。モデルの重みは実行中ずっと同じ場所にあるので、その番地で引く。毎回丸め直すと、行列積の時間の
++/// 4 分の 1 がそれに消えた（実機計測 2026-12-26）。全部で重み 1 個あたり 2 バイト（chibi-tts で約 9 MB）を使う。
++static KEEP_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(16 << 20);
++
++/// 取っておく量の上限を変える。空きメモリの少ない本番では、合成中の作業領域が足りなくならない量にする。
++pub fn set_keep_bytes(bytes: usize) {
++    KEEP_BYTES.store(bytes, std::sync::atomic::Ordering::Relaxed);
++}
++static KEPT: std::sync::Mutex<Vec<(usize, std::sync::Arc<Rounded>)>> = std::sync::Mutex::new(Vec::new());
++
++/// 番地 key の重みを丸めたもの。無ければ build で作って取っておく。
++pub fn kept(key: usize, build: impl FnOnce() -> Rounded) -> std::sync::Arc<Rounded> {
++    let mut all = KEPT.lock().unwrap();
++    if let Some((_, found)) = all.iter().find(|(k, _)| *k == key) {
++        return found.clone();
++    }
++    let made = std::sync::Arc::new(build());
++    // 取っておくのは KEEP_BYTES まで。超えたぶんは使うたびに作り直す（遅くなるだけで結果は同じ）
++    let held: usize = all.iter().map(|(_, r)| r.values.len * 2).sum();
++    if held + made.values.len * 2 <= KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
++        all.push((key, made.clone()));
++    }
++    made
++}
++
++/// y[rows, outputs] += x[rows, n] · wᵀ。
++pub fn rows_into(x: &[f32], rows: usize, n: usize, outputs: usize, w: &Rounded, y: &mut [f32]) {
++    assert!(x.len() >= rows * n && y.len() >= rows * outputs && n <= MAX_LEN);
++    let m = n.next_multiple_of(8);
++    assert!(w.values.len == outputs * m && w.scales.len() == outputs);
++    let span = crate::profile::span("w.x");
++    let mut xi = Words::new(rows * m);
++    let mut xs = vec![0f32; rows];
++    for row in 0..rows {
++        xs[row] = quantize(&x[row * n..(row + 1) * n], &mut xi.all_mut()[row * m..(row + 1) * m]);
++    }
++    drop(span);
++    let _dots = crate::profile::span("w.dots");
++    let group = (TILE / m).clamp(1, outputs);
++    let mut sums = vec![0i32; group];
++    for first in (0..outputs).step_by(group) {
++        let count = (outputs - first).min(group);
++        let (wi, ws) = (&w.values.all()[first * m..(first + count) * m], &w.scales[first..first + count]);
++        for row in 0..rows {
++            dots(&xi.all()[row * m..(row + 1) * m], wi, &mut sums[..count], m);
++            let scale = xs[row];
++            for (k, yv) in y[row * outputs + first..row * outputs + first + count].iter_mut().enumerate() {
++                *yv += scale * ws[k] * sums[k] as f32;
++            }
++        }
++    }
++}
++
++/// これより小さい重みは 0 にする: exp(-12) ≈ 6e-6 で、±1023 に丸めると最大の重みの 1/2046 未満は 0 になる。
++const FAINT: f32 = -12.0;
++
++/// row を exp((row - 最大) · scale) に書き換え、その合計を返す（softmax の分子と分母）。
++fn weights(row: &mut [f32], scale: f32) -> f32 {
++    let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++    let mut total = 0.0;
++    for v in row.iter_mut() {
++        let x = (*v - top) * scale;
++        *v = if x > FAINT {
++            // exp(x) = 2ⁿ · exp(r)。n は四捨五入（x <= 0 なので -0.5 して切り捨て）、|r| <= ln2 / 2
++            let n = (x * std::f32::consts::LOG2_E - 0.5) as i32;
++            let r = x - n as f32 * std::f32::consts::LN_2;
++            let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_42 + r * 0.008_333_45))));
++            p * f32::from_bits(((n + 127) as u32) << 23)
++        } else {
++            0.0
++        };
++        total += *v;
++    }
++    total
++}
++
++/// 注意機構の 1 ヘッド: out[rows, width] = softmax(q · kᵀ · scale) · v。q, k, v は [rows, width]。
++///
++/// rows × rows の表は作らず、1 行ずつ「スコア → softmax → v との積」まで済ませる。表は数百 KB になり、ESP32-P4 では
++/// PSRAM との間を何度も行き来して、計算より転送に時間がかかっていた（実機計測 2026-12-26）。
++pub fn attention_head(q: &[f32], k: &[f32], v: &[f32], rows: usize, width: usize, scale: f32, out: &mut [f32]) {
++    assert!(q.len() >= rows * width && k.len() >= rows * width && v.len() >= rows * width && out.len() >= rows * width);
++    assert!(rows <= MAX_LEN && width <= MAX_LEN);
++    let (m, long) = (width.next_multiple_of(8), rows.next_multiple_of(8));
++    let span = crate::profile::span("h.setup");
++    let mut ki = Words::new(rows * m);
++    let mut ks = vec![0f32; rows];
++    for s in 0..rows {
++        ks[s] = quantize(&k[s * width..(s + 1) * width], &mut ki.all_mut()[s * m..(s + 1) * m]);
++    }
++    // v は列ごと（出力の要素ごと）に並べ直して丸める
++    let mut vi = Words::new(width * long);
++    let (mut vs, mut line) = (vec![0f32; width], vec![0f32; rows]);
++    for j in 0..width {
++        for s in 0..rows {
++            line[s] = v[s * width + j];
++        }
++        vs[j] = quantize(&line, &mut vi.all_mut()[j * long..(j + 1) * long]);
++    }
++    drop(span);
++    let (ki, vi, ks, vs) = (&ki, &vi, &ks, &vs);
++    let work = |q: &[f32], out: &mut [f32]| {
++        let (mut qi, mut pi) = (Words::new(m), Words::new(long));
++        let (mut sums, mut row, mut mixed) = (vec![0i32; rows], vec![0f32; rows], vec![0i32; width]);
++        for (qr, or) in q.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
++            let span = crate::profile::span("h.scores");
++            let qs = quantize(qr, qi.all_mut());
++            dots(qi.all(), ki.all(), &mut sums, m);
++            for s in 0..rows {
++                row[s] = qs * ks[s] * sums[s] as f32;
++            }
++            drop(span);
++            let span = crate::profile::span("h.exp");
++            let total = weights(&mut row, scale);
++            drop(span);
++            let span = crate::profile::span("h.round");
++            let ps = quantize(&row, pi.all_mut()) / total;
++            drop(span);
++            let _mix = crate::profile::span("h.mix");
++            dots(pi.all(), vi.all(), &mut mixed, long);
++            for j in 0..width {
++                or[j] = ps * vs[j] * mixed[j] as f32;
++            }
++        }
++    };
++    match crate::par::cut(rows) {
++        Some(cut) => {
++            let (qa, qb) = q[..rows * width].split_at(cut * width);
++            let (oa, ob) = out[..rows * width].split_at_mut(cut * width);
++            crate::par::join(|| work(qa, oa), || work(qb, ob));
++        }
++        None => work(&q[..rows * width], &mut out[..rows * width]),
++    }
++}
+diff -ruN -x target upstream/crates/tts/Cargo.toml firmware/chibi-p4x/vendor/tts/Cargo.toml
+--- upstream/crates/tts/Cargo.toml	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/tts/Cargo.toml	2026-12-26 04:36:47
+@@ -1,23 +1,20 @@
+ [package]
+ name = "chibi-tts"
+ description = "The chibi-tts voice model (ids and pitch marks to speech) in the browser"
+-version.workspace = true
+-edition.workspace = true
+-publish.workspace = true
++version = "0.1.0"
++edition = "2024"
++publish = false
+ 
+ [lib]
+ crate-type = ["cdylib", "rlib"]
+ 
+ [dependencies]
+-chibi-core.workspace = true
++chibi-core = { path = "../core" }
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+-wasm-bindgen.workspace = true
++wasm-bindgen = "=0.2.130"
+ 
+ [dev-dependencies]
+-serde_json.workspace = true
++serde_json = "1"
+ 
+ # Each crate names its check apart, since examples of one name collide in the shared target folder.
+-[[example]]
+-name = "check-tts"
+-path = "examples/check.rs"
+diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/tts/src/model.rs
+--- upstream/crates/tts/src/model.rs	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/tts/src/model.rs	2026-12-26 05:54:57
+@@ -190,11 +190,15 @@
+     fn attention(&self, x: &[f32], rows: usize, block: &Block, table: &(Vec<f32>, Vec<f32>)) -> Vec<f32> {
+         let (channels, heads) = (self.config.channels, self.config.heads);
+         let width = channels / heads;
++        let span = chibi_core::profile::span("a.qkv");
+         let qkv = block.qkv.apply(x, rows);
++        drop(span);
++        let _rest = chibi_core::profile::span("a.rest");
+         let scale = 1.0 / (width as f32).sqrt();
+         let mut mixed = vec![0f32; rows * channels];
+         let (mut q, mut kt, mut v) = (vec![0f32; rows * width], vec![0f32; width * rows], vec![0f32; rows * width]);
+-        let mut scores = vec![0f32; rows * rows];
++        let wide = chibi_core::wide::enabled(rows.max(width));
++        let mut scores = vec![0f32; if wide { 0 } else { rows * rows }];
+         for h in 0..heads {
+             for t in 0..rows {
+                 let base = t * 3 * channels + h * width;
+@@ -209,17 +213,36 @@
+                 }
+                 v[t * width..(t + 1) * width].copy_from_slice(&qkv[base + 2 * channels..base + 2 * channels + width]);
+             }
+-            scores.fill(0.0);
+-            accumulate(&q, &kt, rows, width, rows, &mut scores);
+-            for row in scores.chunks_exact_mut(rows) {
+-                softmax(row, scale);
+-            }
+             let mut out = vec![0f32; rows * width];
+-            accumulate(&scores, &v, rows, rows, width, &mut out);
++            if wide {
++                // p4x-charm: P4 では 16 ビット整数の内積で、1 行ずつ取る（wide.rs）
++                let _head = chibi_core::profile::span("a.head");
++                chibi_core::wide::attention_head(&q, &crate::ops::transposed(&kt, width, rows), &v, rows, width, scale, &mut out);
++            } else {
++                scores.fill(0.0);
++                let span = chibi_core::profile::span("a.scores");
++                accumulate(&q, &kt, rows, width, rows, &mut scores);
++                drop(span);
++                let span = chibi_core::profile::span("a.softmax");
++                // 行ごとの計算なので、半分ずつ 2 コアで行う（p4x-charm が足した）
++                match chibi_core::par::cut(rows) {
++                    Some(cut) => {
++                        let (a, b) = scores.split_at_mut(cut * rows);
++                        chibi_core::par::join(|| a.chunks_exact_mut(rows).for_each(|row| softmax(row, scale)),
++                                              || b.chunks_exact_mut(rows).for_each(|row| softmax(row, scale)));
++                    }
++                    None => scores.chunks_exact_mut(rows).for_each(|row| softmax(row, scale)),
++                }
++                drop(span);
++                let span = chibi_core::profile::span("a.mix");
++                accumulate(&scores, &v, rows, rows, width, &mut out);
++                drop(span);
++            }
+             for t in 0..rows {
+                 mixed[t * channels + h * width..t * channels + (h + 1) * width].copy_from_slice(&out[t * width..(t + 1) * width]);
+             }
+         }
++        let _out = chibi_core::profile::span("a.out");
+         block.out.apply(&mixed, rows)
+     }
+ 
+@@ -239,14 +262,23 @@
+         for block in &stack.blocks {
+             let mut y = x.clone();
+             layer_norm(&mut y, block.norm1.w, block.norm1.b);
++            let span = chibi_core::profile::span("s.attention");
+             for (a, b) in x.iter_mut().zip(self.attention(&y, rows, block, &table)) {
+                 *a += b;
+             }
++            drop(span);
+             let mut y = x.clone();
+             layer_norm(&mut y, block.norm2.w, block.norm2.b);
++            let span = chibi_core::profile::span("s.depthwise");
+             let near = depthwise(&y, &block.depthwise.0, block.depthwise.1, rows, channels, self.config.kernel);
++            drop(span);
++            let span = chibi_core::profile::span("s.expand");
+             let mut wide = block.expand.apply(&near, rows);
++            drop(span);
++            let span = chibi_core::profile::span("s.gelu");
+             gelu(&mut wide);
++            drop(span);
++            let _project = chibi_core::profile::span("s.project");
+             for (a, b) in x.iter_mut().zip(block.project.apply(&wide, rows)) {
+                 *a += b;
+             }
+@@ -300,8 +332,12 @@
+                 x[t * channels + i] = token[i] + pitch[i] + voice[i];
+             }
+         }
++        let span = chibi_core::profile::span("encoder");
+         let hidden = self.stack(&self.encoder, x, n);
++        drop(span);
++        let span = chibi_core::profile::span("durations");
+         let predicted = self.predict_durations(&hidden, n);
++        drop(span);
+         let durations = timing(self.durations(&predicted, ids, o.speed))?;
+         if durations.len() != n {
+             return Err(String::from("expected a duration for each token").into());
+@@ -329,7 +365,9 @@
+             }
+         }
+         // Each frame's log(F0 / reference), voicing and energy.
++        let span = chibi_core::profile::span("prosody");
+         let melody = self.stack(&self.prosody_stack, x, frames);
++        drop(span);
+         let mut prosody = self.prosody_head.apply(&melody, frames);
+         for t in 0..frames {
+             if c.vowels[ids[owner[t]]] {
+@@ -350,8 +388,12 @@
+         for (a, b) in x.iter_mut().zip(&melody) {
+             *a += b;
+         }
++        let span = chibi_core::profile::span("acoustic");
+         let acoustic = self.stack(&self.acoustic_stack, x, frames);
++        drop(span);
++        let span = chibi_core::profile::span("vocode");
+         let mut audio = self.vocode(&acoustic, &f0, o, noise, phase_white)?;
++        drop(span);
+         let lead = if c.edges[ids[0]] { durations[0] } else { 0 };
+         let trail = if c.edges[ids[n - 1]] { durations[n - 1] } else { 0 };
+         edge_gain(&mut audio, lead, trail, c.hop);
+@@ -407,7 +449,8 @@
+         let bins = c.synth_fft / 2 + 1;
+         let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
+         let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
+-        let voiced = filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
++        // 声の成分と雑音の成分は互いに独立なので、2 コアで並べて作る（p4x-charm が足した）
++        let voiced_of = || filter(&pulses, &self.synth_fft, c.synth_hop, harmonic_frames, |f, cepstrum| {
+             let sub = f.min(h_steps * frames - 1);
+             let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
+             for i in 0..c.cep_causal {
+@@ -426,7 +469,7 @@
+             Some(noise) => noise.get(..samples).ok_or("the noise given is shorter than the utterance's samples")?,
+             None => { generated = gaussian(samples, o.seed); &generated[..] }
+         };
+-        let unvoiced = filter(noise, &self.noise_fft, c.noise_hop, g_steps * frames + 3, |f, cepstrum| {
++        let unvoiced_of = || filter(noise, &self.noise_fft, c.noise_hop, g_steps * frames + 3, |f, cepstrum| {
+             let sub = f.min(g_steps * frames - 1);
+             let here = sub / g_steps;
+             for i in 0..c.noise_cep {
+@@ -434,6 +477,7 @@
+             }
+             cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
+         }, None);
++        let (voiced, unvoiced) = chibi_core::par::both(voiced_of, unvoiced_of);
+         Ok(voiced.iter().zip(&unvoiced).map(|(a, b)| a + b).collect())
+     }
+ }
+diff -ruN -x target upstream/crates/yomi/Cargo.toml firmware/chibi-p4x/vendor/yomi/Cargo.toml
+--- upstream/crates/yomi/Cargo.toml	2026-12-26 04:13:39
++++ firmware/chibi-p4x/vendor/yomi/Cargo.toml	2026-12-26 04:36:47
+@@ -1,21 +1,18 @@
+ [package]
+ name = "chibi-yomi"
+ description = "chibi-yomi (readings and pitch accent of Japanese text) in the browser"
+-version.workspace = true
+-edition.workspace = true
+-publish.workspace = true
++version = "0.1.0"
++edition = "2024"
++publish = false
+ 
+ [lib]
+ crate-type = ["cdylib", "rlib"]
+ 
+ [dependencies]
+-chibi-core.workspace = true
+-serde_json.workspace = true
++chibi-core = { path = "../core" }
++serde_json = "1"
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+-wasm-bindgen.workspace = true
++wasm-bindgen = "=0.2.130"
+ 
+ # Each crate names its check apart, since examples of one name collide in the shared target folder.
+-[[example]]
+-name = "check-yomi"
+-path = "examples/check.rs"
