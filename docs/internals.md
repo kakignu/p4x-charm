@@ -23,7 +23,7 @@ ESP32-P4 向けにビルドして本体に入れてある（`firmware/chibi-p4x`
 
 ## chibi-runtime との差分と、P4X への移植で変えたこと
 
-差分そのものは [chibi-runtime-5108208.patch](chibi-runtime-5108208.patch)（元: chibi-runtime rev 5108208、追加 601 行・削除 31 行）。
+差分そのものは [chibi-runtime-5108208.patch](chibi-runtime-5108208.patch)（元: chibi-runtime rev 5108208、追加 610 行・削除 31 行）。
 
 ### 元にしたもの
 
@@ -90,9 +90,9 @@ PIE は Rust のアセンブラが知らないので、`.S` だけ Arduino 付�
 
 本番ファームウェアでは同じ文が 8.3 秒（取り置きを減らしているため）。
 
-### まだ決めていないこと
+### 変更の表示
 
-- 変更したファイルへの表示のしかた（Apache-2.0 が求めている。今は足した箇所の「p4x-charm」の印と、上の表だけ）
+- 変更したファイルは 1 行目にその旨を書いてある。リポジトリ全体は Apache-2.0（`LICENSE`、`NOTICE`）
 
 ### モデルのライセンス（2026-12-26 に配布元の表記で確認）
 

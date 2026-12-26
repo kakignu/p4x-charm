@@ -1,3 +1,4 @@
+// Added by p4x-charm (2026-12) for ESP32-P4; not part of chibi-runtime. Apache-2.0.
 //! p4x-charm が足したもの: 行列積を 16 ビット整数の内積で取る。ESP32-P4 の SIMD 命令 (PIE) は整数しか扱えず、
 //! 浮動小数の積和は 1 つずつになるので、行ごとに ±1023 へ丸めてから 8 要素ずつ掛けて足す。
 //!

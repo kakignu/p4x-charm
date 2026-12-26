@@ -1,0 +1,10 @@
+P4X Charm
+Copyright 2026 kakignu
+
+This product includes software from chibi-runtime
+(https://github.com/simulacra-inc/chibi-runtime, rev 5108208),
+Copyright 2026 Sakasegawa, licensed under the Apache License 2.0.
+The crates core, tts and yomi are in firmware/chibi-p4x/vendor/ and were
+modified for ESP32-P4. Each modified file says so on its first line, and
+docs/chibi-runtime-5108208.patch holds the changes.
+firmware/ChibiP4X/src/esp32p4/libchibi_p4x.a is built from them.

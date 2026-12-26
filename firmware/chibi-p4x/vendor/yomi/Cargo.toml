@@ -1,3 +1,4 @@
+# Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
 [package]
 name = "chibi-yomi"
 description = "chibi-yomi (readings and pitch accent of Japanese text) in the browser"

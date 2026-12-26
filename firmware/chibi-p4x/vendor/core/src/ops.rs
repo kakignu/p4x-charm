@@ -1,3 +1,4 @@
+// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
 //! Element-wise and row-wise operations over row-major [rows, width] arrays.
 use crate::fastmath;
 

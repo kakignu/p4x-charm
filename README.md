@@ -148,4 +148,4 @@ firmware/build.sh models
 
 - 端末内の音声合成は [chibi-runtime](https://github.com/simulacra-inc/chibi-runtime)（Apache-2.0、rev 5108208）を `firmware/chibi-p4x/vendor/` に取り込み、ESP32-P4 向けに変更したものです。変更点は [docs/internals.md](docs/internals.md) と [docs/chibi-runtime-5108208.patch](docs/chibi-runtime-5108208.patch) にあります
 - 音声モデル [chibi-tts](https://github.com/simulacra-inc/chibi-tts) と [chibi-yomi](https://github.com/simulacra-inc/chibi-yomi) は Apache-2.0 です（このリポジトリには入っていません）
-- それ以外のコード（ブリッジ、ファームウェア）のライセンスはまだ決めていません
+- このリポジトリ全体は Apache License 2.0 です（[LICENSE](LICENSE)、[NOTICE](NOTICE)）。使って配布するときは、著作権表示と NOTICE を残し、変更したファイルにはその旨を書いてください

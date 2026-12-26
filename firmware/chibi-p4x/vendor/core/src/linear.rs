@@ -1,3 +1,4 @@
+// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
 //! Matrix products over row-major arrays. Weights are read as stored and expanded sixteen output columns at a time into a tile
 //! that every row of the input uses. Each output adds its inputs in input order, so the result is the same whatever the
 //! weights' storage or layout.

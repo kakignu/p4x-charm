@@ -1,7 +1,8 @@
 diff -ruN -x target upstream/crates/core/Cargo.toml firmware/chibi-p4x/vendor/core/Cargo.toml
 --- upstream/crates/core/Cargo.toml	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/core/Cargo.toml	2026-12-26 04:46:22
-@@ -1,6 +1,10 @@
++++ firmware/chibi-p4x/vendor/core/Cargo.toml	2026-12-26 20:50:56
+@@ -1,6 +1,11 @@
++# Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
  [package]
  name = "chibi-core"
  description = "GGUF reading, weight expansion and SIMD kernels shared by the chibi runtimes"
@@ -17,8 +18,13 @@ diff -ruN -x target upstream/crates/core/Cargo.toml firmware/chibi-p4x/vendor/co
 +small-tile = []
 diff -ruN -x target upstream/crates/core/src/integer.rs firmware/chibi-p4x/vendor/core/src/integer.rs
 --- upstream/crates/core/src/integer.rs	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/core/src/integer.rs	2026-12-26 05:56:56
-@@ -33,7 +33,26 @@
++++ firmware/chibi-p4x/vendor/core/src/integer.rs	2026-12-26 20:50:56
+@@ -1,3 +1,4 @@
++// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
+ //! Matrix products on the integers of Q4_1 weights. Each row's inputs are rounded to 8 bits a block of 32 at a time, each
+ //! block's products are added as integers, and the sum is scaled into a float32 output. The relaxed SIMD build adds sixteen
+ //! products in one instruction where the float32 product makes four, at the cost of the inputs' rounding.
+@@ -33,7 +34,26 @@
      }
  
      pub fn apply(&self, x: &[f32], bias: Option<&[f32]>, rows: usize, inputs: usize, outputs: usize) -> Vec<f32> {
@@ -45,7 +51,7 @@ diff -ruN -x target upstream/crates/core/src/integer.rs firmware/chibi-p4x/vendo
              Weights::Q4(raw) if self.integer => Q4 { raw, inputs, outputs, blocks: inputs / BLOCK }.apply(x, bias, rows),
              _ => linear::linear_rows(x, &self.w, bias, rows, inputs, outputs),
          }
-@@ -48,7 +67,154 @@
+@@ -48,7 +68,154 @@
      blocks: usize,
  }
  
@@ -202,8 +208,13 @@ diff -ruN -x target upstream/crates/core/src/integer.rs firmware/chibi-p4x/vendo
          assert!(x.len() >= rows * self.inputs);
 diff -ruN -x target upstream/crates/core/src/lib.rs firmware/chibi-p4x/vendor/core/src/lib.rs
 --- upstream/crates/core/src/lib.rs	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/core/src/lib.rs	2026-12-26 05:54:57
-@@ -6,3 +6,132 @@
++++ firmware/chibi-p4x/vendor/core/src/lib.rs	2026-12-26 20:50:56
+@@ -1,3 +1,4 @@
++// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
+ pub mod fastmath;
+ pub mod gguf;
+ pub mod integer;
+@@ -6,3 +7,132 @@
  pub mod npy;
  pub mod ops;
  pub mod weights;
@@ -338,8 +349,13 @@ diff -ruN -x target upstream/crates/core/src/lib.rs firmware/chibi-p4x/vendor/co
 +}
 diff -ruN -x target upstream/crates/core/src/linear.rs firmware/chibi-p4x/vendor/core/src/linear.rs
 --- upstream/crates/core/src/linear.rs	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/core/src/linear.rs	2026-12-26 04:46:22
-@@ -5,6 +5,8 @@
++++ firmware/chibi-p4x/vendor/core/src/linear.rs	2026-12-26 20:50:56
+@@ -1,3 +1,4 @@
++// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
+ //! Matrix products over row-major arrays. Weights are read as stored and expanded sixteen output columns at a time into a tile
+ //! that every row of the input uses. Each output adds its inputs in input order, so the result is the same whatever the
+ //! weights' storage or layout.
+@@ -5,6 +6,8 @@
  
  const ROWS: usize = 4;
  const COLUMNS: usize = 16;
@@ -348,7 +364,7 @@ diff -ruN -x target upstream/crates/core/src/linear.rs firmware/chibi-p4x/vendor
  
  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
  #[allow(clippy::too_many_arguments)]
-@@ -60,8 +62,32 @@
+@@ -60,8 +63,32 @@
              r += ROWS;
              continue;
          }
@@ -382,7 +398,7 @@ diff -ruN -x target upstream/crates/core/src/linear.rs firmware/chibi-p4x/vendor
              let mut sums = [[0f32; COLUMNS]; ROWS];
              for (a, sum) in sums.iter_mut().enumerate() {
                  sum.copy_from_slice(&y[(r + a) * outputs + o..(r + a) * outputs + o + COLUMNS]);
-@@ -96,6 +122,17 @@
+@@ -96,6 +123,17 @@
  /// y[rows, outputs] += x[rows, inputs] · w[inputs, outputs].
  pub fn accumulate(x: &[f32], w: &[f32], rows: usize, inputs: usize, outputs: usize, y: &mut [f32]) {
      assert!(x.len() >= rows * inputs && w.len() >= inputs * outputs && y.len() >= rows * outputs);
@@ -402,8 +418,13 @@ diff -ruN -x target upstream/crates/core/src/linear.rs firmware/chibi-p4x/vendor
          let width = (outputs - o).min(COLUMNS);
 diff -ruN -x target upstream/crates/core/src/ops.rs firmware/chibi-p4x/vendor/core/src/ops.rs
 --- upstream/crates/core/src/ops.rs	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/core/src/ops.rs	2026-12-26 04:51:04
-@@ -77,6 +77,16 @@
++++ firmware/chibi-p4x/vendor/core/src/ops.rs	2026-12-26 20:50:56
+@@ -1,3 +1,4 @@
++// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
+ //! Element-wise and row-wise operations over row-major [rows, width] arrays.
+ use crate::fastmath;
+ 
+@@ -77,6 +78,16 @@
  
  /// The erf form, as PyTorch's F.gelu.
  pub fn gelu(x: &mut [f32]) {
@@ -422,8 +443,9 @@ diff -ruN -x target upstream/crates/core/src/ops.rs firmware/chibi-p4x/vendor/co
          use core::arch::wasm32::*;
 diff -ruN -x target upstream/crates/core/src/wide.rs firmware/chibi-p4x/vendor/core/src/wide.rs
 --- upstream/crates/core/src/wide.rs	1970-01-01 09:00:00
-+++ firmware/chibi-p4x/vendor/core/src/wide.rs	2026-12-26 15:39:37
-@@ -0,0 +1,236 @@
++++ firmware/chibi-p4x/vendor/core/src/wide.rs	2026-12-26 20:50:56
+@@ -0,0 +1,237 @@
++// Added by p4x-charm (2026-12) for ESP32-P4; not part of chibi-runtime. Apache-2.0.
 +//! p4x-charm が足したもの: 行列積を 16 ビット整数の内積で取る。ESP32-P4 の SIMD 命令 (PIE) は整数しか扱えず、
 +//! 浮動小数の積和は 1 つずつになるので、行ごとに ±1023 へ丸めてから 8 要素ずつ掛けて足す。
 +//!
@@ -662,8 +684,9 @@ diff -ruN -x target upstream/crates/core/src/wide.rs firmware/chibi-p4x/vendor/c
 +}
 diff -ruN -x target upstream/crates/tts/Cargo.toml firmware/chibi-p4x/vendor/tts/Cargo.toml
 --- upstream/crates/tts/Cargo.toml	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/tts/Cargo.toml	2026-12-26 04:36:47
-@@ -1,23 +1,20 @@
++++ firmware/chibi-p4x/vendor/tts/Cargo.toml	2026-12-26 20:50:56
+@@ -1,23 +1,21 @@
++# Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
  [package]
  name = "chibi-tts"
  description = "The chibi-tts voice model (ids and pitch marks to speech) in the browser"
@@ -695,8 +718,13 @@ diff -ruN -x target upstream/crates/tts/Cargo.toml firmware/chibi-p4x/vendor/tts
 -path = "examples/check.rs"
 diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/tts/src/model.rs
 --- upstream/crates/tts/src/model.rs	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/tts/src/model.rs	2026-12-26 05:54:57
-@@ -190,11 +190,15 @@
++++ firmware/chibi-p4x/vendor/tts/src/model.rs	2026-12-26 20:50:56
+@@ -1,3 +1,4 @@
++// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
+ //! ChibiTTS.synthesize for one utterance, on the weights of a layout-2 GGUF from reference/tts/convert.py.
+ use chibi_core::gguf::{Gguf, shape_text};
+ use chibi_core::integer::Matrix;
+@@ -190,11 +191,15 @@
      fn attention(&self, x: &[f32], rows: usize, block: &Block, table: &(Vec<f32>, Vec<f32>)) -> Vec<f32> {
          let (channels, heads) = (self.config.channels, self.config.heads);
          let width = channels / heads;
@@ -713,7 +741,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
          for h in 0..heads {
              for t in 0..rows {
                  let base = t * 3 * channels + h * width;
-@@ -209,17 +213,36 @@
+@@ -209,17 +214,36 @@
                  }
                  v[t * width..(t + 1) * width].copy_from_slice(&qkv[base + 2 * channels..base + 2 * channels + width]);
              }
@@ -756,7 +784,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
          block.out.apply(&mixed, rows)
      }
  
-@@ -239,14 +262,23 @@
+@@ -239,14 +263,23 @@
          for block in &stack.blocks {
              let mut y = x.clone();
              layer_norm(&mut y, block.norm1.w, block.norm1.b);
@@ -780,7 +808,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
              for (a, b) in x.iter_mut().zip(block.project.apply(&wide, rows)) {
                  *a += b;
              }
-@@ -300,8 +332,12 @@
+@@ -300,8 +333,12 @@
                  x[t * channels + i] = token[i] + pitch[i] + voice[i];
              }
          }
@@ -793,7 +821,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
          let durations = timing(self.durations(&predicted, ids, o.speed))?;
          if durations.len() != n {
              return Err(String::from("expected a duration for each token").into());
-@@ -329,7 +365,9 @@
+@@ -329,7 +366,9 @@
              }
          }
          // Each frame's log(F0 / reference), voicing and energy.
@@ -803,7 +831,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
          let mut prosody = self.prosody_head.apply(&melody, frames);
          for t in 0..frames {
              if c.vowels[ids[owner[t]]] {
-@@ -350,8 +388,12 @@
+@@ -350,8 +389,12 @@
          for (a, b) in x.iter_mut().zip(&melody) {
              *a += b;
          }
@@ -816,7 +844,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
          let lead = if c.edges[ids[0]] { durations[0] } else { 0 };
          let trail = if c.edges[ids[n - 1]] { durations[n - 1] } else { 0 };
          edge_gain(&mut audio, lead, trail, c.hop);
-@@ -407,7 +449,8 @@
+@@ -407,7 +450,8 @@
          let bins = c.synth_fft / 2 + 1;
          let rotate = field.as_ref().map(|f| move |frame: usize, k: usize| f[frame * bins + k]);
          let pulses = pulse_train(f0, c.sample_rate, c.hop, c.harmonic_limit);
@@ -826,7 +854,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
              let sub = f.min(h_steps * frames - 1);
              let (here, next) = (sub / h_steps, ((sub + 1) / h_steps).min(frames - 1));
              for i in 0..c.cep_causal {
-@@ -426,7 +469,7 @@
+@@ -426,7 +470,7 @@
              Some(noise) => noise.get(..samples).ok_or("the noise given is shorter than the utterance's samples")?,
              None => { generated = gaussian(samples, o.seed); &generated[..] }
          };
@@ -835,7 +863,7 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
              let sub = f.min(g_steps * frames - 1);
              let here = sub / g_steps;
              for i in 0..c.noise_cep {
-@@ -434,6 +477,7 @@
+@@ -434,6 +478,7 @@
              }
              cepstrum[0] += g[here * gw + c.noise_cep + sub % g_steps];
          }, None);
@@ -845,8 +873,9 @@ diff -ruN -x target upstream/crates/tts/src/model.rs firmware/chibi-p4x/vendor/t
  }
 diff -ruN -x target upstream/crates/yomi/Cargo.toml firmware/chibi-p4x/vendor/yomi/Cargo.toml
 --- upstream/crates/yomi/Cargo.toml	2026-12-26 04:13:39
-+++ firmware/chibi-p4x/vendor/yomi/Cargo.toml	2026-12-26 04:36:47
-@@ -1,21 +1,18 @@
++++ firmware/chibi-p4x/vendor/yomi/Cargo.toml	2026-12-26 20:50:56
+@@ -1,21 +1,19 @@
++# Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
  [package]
  name = "chibi-yomi"
  description = "chibi-yomi (readings and pitch accent of Japanese text) in the browser"

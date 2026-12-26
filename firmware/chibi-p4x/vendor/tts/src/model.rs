@@ -1,3 +1,4 @@
+// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
 //! ChibiTTS.synthesize for one utterance, on the weights of a layout-2 GGUF from reference/tts/convert.py.
 use chibi_core::gguf::{Gguf, shape_text};
 use chibi_core::integer::Matrix;

@@ -1,3 +1,4 @@
+// Modified by p4x-charm (2026-12) for ESP32-P4; see docs/chibi-runtime-5108208.patch for the changes from chibi-runtime rev 5108208.
 //! Matrix products on the integers of Q4_1 weights. Each row's inputs are rounded to 8 bits a block of 32 at a time, each
 //! block's products are added as integers, and the sum is scaled into a float32 output. The relaxed SIMD build adds sixteen
 //! products in one instruction where the float32 product makes four, at the cost of the inputs' rounding.
